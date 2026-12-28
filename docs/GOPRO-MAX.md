@@ -50,6 +50,41 @@ Check `source_quality` (`proxy` or `original`) and `rendered_from` in the previe
 - Each half is a 704 × 704 lens view. The renderer applies the camera's radial polynomial, axis stretch and relative lens rotation, then stitches the two projected views. The current model assumes recentered 3008-pixel crops of a 4056 × 3040 calibration grid. It estimates row timing from the original gyro with a 21 ms top-to-bottom readout. The middle row shares the original exposure pose. Both crop and readout are empirical estimates from one real camera pair.
 - The proxy has less detail and a different stitch from the in-camera cube. Nearby objects, lens joins and rapid pans can differ by several pixels. Check any critical framing with the original.
 
+## Optional NVIDIA acceleration on Windows
+
+The development branch `feature/max-nvidia-pipes` includes [Risto's NVENC changes](https://github.com/rippe77/reframe360/commit/ed6e1cc1f3a33d3cc440b39b53ce46292829493b) and [NVDEC changes](https://github.com/rippe77/reframe360/commit/5b462a5e82325b4d8165155c44fcda1121d4c691). Windows still defaults to software. Select hardware per render. The shot file remains usable on other machines.
+
+```powershell
+.\reframe360.exe shot preview shot.json --encoder nvenc -o quick.mp4
+.\reframe360.exe clip export shot.json --color-grade rec709 --decoder nvdec --encoder nvenc -o view.mp4
+.\reframe360.exe clip export shot.json --color-grade rec709 --decoder software --encoder software -o cpu.mp4
+```
+
+- A preview can use an LRV and NVENC. It keeps software decoding and needs no decoder flag. A MAX export always reads both HEVC strips from the original. With NVDEC, both strips return to system memory before the cube sampler projects them. Stabilisation, stitching and grading stay on the CPU.
+- Check `rendered_from`, `decoder` and `encoder` on export. Expect `nvdec` and `h264_nvenc` when both are selected. Run `py helpers/check-max.py .\reframe360.exe --nvidia` to exercise the proxy and both strips on a real GPU using synthetic media. The ordinary fixture needs no GPU. Put matching FFmpeg tools on PATH or set `FFMPEG` and `FFPROBE` for the fixture.
+- NVENC can create larger files. The optional `--max-bitrate-mbps 60` sets a rate limit for MP4. Short bursts can exceed it. Check the finished file size separately. ProRes encoding remains on the CPU.
+- Use matching FFmpeg and FFprobe builds next to the executable. Explicit environment paths take priority. A listed encoder can still fail if FFmpeg expects a newer NVIDIA API than the driver provides. Use a compatible build or select software. There is no automatic switch to a different encoder.
+
+### Windows streaming build
+
+The Windows build uses [Risto's 256 KiB streaming change](https://github.com/rippe77/blood/commit/7352f74b360e84a7307298e9c6a71286a68d8a65) with the pinned Blood 0.0.24 sources. It increases transfer sizes for streaming input and output and appends completed reads directly. Ordinary captured commands and error output keep their usual buffers. This is a build option, independent of GPU settings.
+
+In a fresh PowerShell 7.3+ session with Git and the Blood Windows build prerequisites, run these commands from the repository root. The helper needs network access to fetch two pinned commits and an unused build directory. It omits a test-only change for a file absent from this Blood version. It runs the streaming regression and builds a separate standard library without changing the installed compiler.
+
+```powershell
+$work = Join-Path $env:TEMP ("max-pipes-" + [guid]::NewGuid())
+& .\helpers\windows-streaming-std.ps1 -BuildRoot $work
+$env:BLOOD_STD_STORE = Join-Path $work "std-store"
+$env:BLOOD_CACHE_DIR = Join-Path $work "cache"
+$env:BLOOD_DAEMON = "0"
+blood pkg fetch
+blood check
+blood test
+blood build --lto thin -o reframe360.exe
+```
+
+The executable is self-contained with respect to Blood. Keep FFmpeg and FFprobe with it. To compare against standard pipes, build in another session with the stock compiler environment and use the same video tools, shot, codec settings and hardware. Compare several runs and check the decoded frames.
+
 ## Supported layout and limits
 
 - Use two unrotated GoPro HEVC tracks, each 4096 × 1344, with the same constant rate between 23.976 and 30 fps and the same 8-bit BT.709 colour tags and range. The two tracks and the `gpmd` track must start together at zero. The usable count is the shorter track. One extra video frame on a single strip is allowed. Larger discrepancies fail validation.

@@ -86,6 +86,8 @@ NVENC requires a compatible NVIDIA GPU, driver and FFmpeg build. Check for `h264
 
 ### Windows x64
 
+For optional MAX acceleration, see [NVDEC, NVENC and the 256 KiB Windows streaming build](docs/GOPRO-MAX.md#optional-nvidia-acceleration-on-windows). Windows defaults to software decoding and encoding.
+
 Download the [Windows ZIP](https://github.com/joshp123/reframe360/releases/latest/download/reframe360-windows-x86_64.zip) and extract it. Keep `reframe360.exe`, `ffmpeg.exe` and `ffprobe.exe` together. No build tools or WSL are needed. For MCP, set the command to the full path of `reframe360.exe` and the arguments to `["mcp"]`.
 
 The ZIP covers scouting, reframing, preview, export and clip inspection. The default tracker and slow-motion interpolator require macOS. See [optional backends](#optional-backends-swappable) for overrides. The [FFmpeg sources and build script](https://github.com/joshp123/reframe360/releases/latest/download/ffmpeg-windows-source.tar) accompany each Windows release. The Windows build enables both libx264 and h264_nvenc. Only NVENC requires an NVIDIA GPU.

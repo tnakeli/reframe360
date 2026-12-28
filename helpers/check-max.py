@@ -178,7 +178,7 @@ def proxy_file(cwd):
     return path
 
 
-def check(exe, cwd):
+def check(exe, cwd, nvidia=False):
     def run(*args):
         data = subprocess.check_output([exe, *args], cwd=cwd)
         return json.loads(data)
@@ -204,9 +204,41 @@ def check(exe, cwd):
                 or Path(result["rendered_from"]) != Path(source)
                 or result["validation"]["recording"] != "chart.360"):
             raise ValueError(f"{filename} expected {source}, got {result['rendered_from']}")
+        return result
+
+    def export(shot, filename, *options):
+        result = run("clip", "export", shot, "--color-grade", "rec709", *options, "-o", filename)
+        if (not result["verification"]["verified"] or not result["verification"]["has_audio"]
+                or result["rendered_from"] != "chart.360"):
+            raise ValueError(f"{filename} export verification failed")
+        return result
+
+    def verify_nvenc(video, result):
+        if result["encoder"] != "h264_nvenc":
+            raise ValueError(f"{video} expected NVENC, got {result['encoder']}")
+        probe = json.loads(subprocess.check_output([
+            os.getenv("FFPROBE", "ffprobe"), "-v", "error", "-select_streams", "v:0",
+            "-show_frames", "-show_entries",
+            "stream=codec_name,pix_fmt,color_range,color_space,color_transfer,color_primaries:"
+            "frame=best_effort_timestamp_time:format_tags=comment", "-of", "json", video,
+        ], cwd=cwd))
+        stream, = probe["streams"]
+        if (stream["codec_name"] != "h264" or stream["pix_fmt"] != "yuv420p"
+                or stream.get("color_range") != "tv"
+                or any(stream.get(k) != "bt709" for k in ("color_space", "color_transfer", "color_primaries"))):
+            raise ValueError(f"{video} unexpected H.264 format or colour tags {stream}")
+        times = [float(f["best_effort_timestamp_time"]) for f in probe["frames"]]
+        if len(times) != FRAMES or any(abs(t - i / FPS) > 1e-6 for i, t in enumerate(times)):
+            raise ValueError(f"{video} unexpected presentation times {times}")
+        note = json.loads(probe["format"]["tags"]["comment"])
+        if (note["encoder"] != result["encoder"] or note["recording"] != "chart.360"
+                or note["is_preview"] != result.get("is_preview", False)):
+            raise ValueError(f"{video} incorrect embedded render metadata")
 
     camera_file(cwd)
     proxy = proxy_file(cwd)
+    original = cwd / "chart.360"
+    original_bytes, valid = original.read_bytes(), proxy.read_bytes()
     check_listing("list.jpg")
     for label, source, args in [("default", proxy.name, []), ("original", "chart.360", ["--original"])]:
         result = run("recording", "inspect", "chart.360", *args, "--frames", f"0,{FRAMES - 1}",
@@ -219,6 +251,8 @@ def check(exe, cwd):
     if entry["source"] != "chart.360" or Path(entry["decoded_from"]) != Path(proxy.name):
         raise ValueError("The scan lost the original identity or skipped its proxy")
 
+    world = [26 + 40 * (i // 4) for i in range(FRAMES)]
+    marked = [v + (PROXY_MARK if i % 2 == 0 else -PROXY_MARK) for i, v in enumerate(world)]
     for mode in ("world", "camera"):
         shot = f"{mode}.json"
         run("shot", "init", "chart.360", "--end", str(FRAMES / FPS), "--reference-frame", mode,
@@ -226,21 +260,31 @@ def check(exe, cwd):
         if not run("shot", "validate", shot)["valid"]:
             raise ValueError("Unexpected validation failure")
         video = f"{mode}.mp4"
-        result = run("clip", "export", shot, "--color-grade", "rec709", "-o", video)
-        if (not result["verification"]["verified"] or not result["verification"]["has_audio"]
-                or result["rendered_from"] != "chart.360"):
-            raise ValueError("Export verification failed")
-        expected = [26 + 40 * (i // 4) if mode == "world" else 26 for i in range(FRAMES)]
-        verify_centres(video, expected)
-        if mode == "world":
-            preview("preview.mp4", proxy.name)
-            verify_centres("preview.mp4", [v + (PROXY_MARK if i % 2 == 0 else -PROXY_MARK)
-                                          for i, v in enumerate(expected)])
-            preview("original.mp4", "chart.360", "--original")
-            verify_centres("original.mp4", expected)
+        result = export(shot, video)
+        if nvidia and result["encoder"] != "libx264":
+            raise ValueError("Default export did not use software encoding")
+        verify_centres(video, world if mode == "world" else [26] * FRAMES)
+
+    preview("preview.mp4", proxy.name)
+    verify_centres("preview.mp4", marked)
+    preview("original.mp4", original.name, "--original")
+    verify_centres("original.mp4", world)
+
+    if nvidia:
+        options = ("--encoder", "nvenc", "--max-bitrate-mbps", "12")
+        result = preview("preview-nvenc.mp4", proxy.name, *options)
+        verify_nvenc("preview-nvenc.mp4", result)
+        verify_centres("preview-nvenc.mp4", marked)
+        result = export("world.json", "world-nvidia.mp4", *options, "--decoder", "nvdec")
+        if result["decoder"] != "nvdec":
+            raise ValueError(f"Expected NVDEC, got {result['decoder']}")
+        verify_nvenc("world-nvidia.mp4", result)
+        verify_centres("world-nvidia.mp4", world)
+
+    if original.read_bytes() != original_bytes or proxy.read_bytes() != valid:
+        raise ValueError("The original or LRV was modified")
 
     # Test the lowercase suffix too, including on case-insensitive file systems.
-    valid = proxy.read_bytes()
     proxy.unlink()
     preview("missing.jpg", "chart.360", "--frames", "0")
     peer = cwd / "chart.lrv"
@@ -267,19 +311,24 @@ def check(exe, cwd):
     pos, size = int(packets[-1]["pos"]), int(packets[-1]["size"])
     peer.write_bytes(valid[:pos] + bytes(size) + valid[pos + size:])
     preview("decode-retry.mp4", "chart.360")
-    verify_centres("decode-retry.mp4", [26 + 40 * (i // 4) for i in range(FRAMES)])
+    verify_centres("decode-retry.mp4", world)
 
     peer.write_bytes(valid[:-12])
     preview("truncated.jpg", "chart.360", "--frames", "0")
     peer.write_bytes(b"")
     check_listing("empty.jpg")
     preview("fallback.mp4", "chart.360")
-    verify_centres("fallback.mp4", [26 + 40 * (i // 4) for i in range(FRAMES)])
+    verify_centres("fallback.mp4", world)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path, help="Path to the built reframe360 executable")
+    parser.add_argument("--nvidia", action="store_true",
+                        help="Also test NVENC preview and NVDEC/NVENC export on a compatible NVIDIA GPU")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="reframe360-max-") as directory:
-        check(parser.parse_args().binary.resolve(strict=True), Path(directory))
+        check(args.binary.resolve(strict=True), Path(directory), args.nvidia)
     print("MAX fixture passed for six faces, LRV selection, fallback, export and camera hold.")
+    if args.nvidia:
+        print("NVENC proxy preview and NVDEC/NVENC original export passed.")
