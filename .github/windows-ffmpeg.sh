@@ -34,11 +34,13 @@ make -j"$(nproc)" install
 cd ../ffmpeg-9.1
 export PKG_CONFIG_LIBDIR="$src/local/lib/pkgconfig"
 ./configure --arch=x86_64 --target-os=mingw32 --cross-prefix=x86_64-w64-mingw32- \
+    --enable-ffnvcodec --enable-nvdec --enable-nvenc \
     --pkg-config=pkg-config --pkg-config-flags=--static --extra-ldflags=-static \
     --disable-autodetect --enable-gpl --enable-libx264 --disable-doc --disable-debug \
-    --enable-ffnvcodec --enable-nvenc --disable-network --disable-ffplay \
+    --disable-network --disable-ffplay \
     --disable-encoders --enable-encoder=libx264,h264_nvenc,prores_ks,aac,pcm_s16le,rawvideo,mjpeg
 make -j"$(nproc)" ffmpeg.exe ffprobe.exe
+grep -qx '#define CONFIG_HEVC_NVDEC_HWACCEL 1' config_components.h
 cp ffmpeg.exe ffprobe.exe "$out"
 cp COPYING.GPLv2 "$out/FFmpeg-COPYING.txt"
 cp ../x264/COPYING "$out/x264-COPYING.txt"
