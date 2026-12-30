@@ -119,7 +119,7 @@ test "MAX handles a vertical first frame, an upside-down start and non-body-fixe
 }
 
 test "MAX carries image roll and gravity through the camera rotation in the same frame" {
-    let roll = Quat.about_z(radians(5.0))
+    let roll = Quat.about_z(radians(20.0004))
     let body = Quat.about_y(radians(60.0))
     let t = MaxTelemetry {
         cori: [NO_ROTATION, body], iori: [NO_ROTATION, roll],
@@ -130,6 +130,8 @@ test "MAX carries image roll and gravity through the camera rotation in the same
         assert angle_between(a.rotations[1].apply(roll.apply(body.apply(ray))), ray) < 1.0e-5
     }
     assert angle_between(a.rotations[1].apply(a.up[1]), UP) < 1.0e-5
-    t.iori[1] = Quat.about_z(radians(11.0))
+    t.iori[1] = Quat.about_z(radians(-20.0))
+    assert (try max_attitude(t)) is .Ok(_)
+    t.iori[1] = Quat.about_z(radians(20.02))
     assert (try max_attitude(t)) is .Err(_)
 }

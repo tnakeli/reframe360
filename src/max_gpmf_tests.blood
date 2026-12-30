@@ -10,12 +10,16 @@ priv fn max_tag(mut dst: Vec<u8>, key: str, kind: u8, size: u8, content: [u8]) {
 }
 
 priv fn max_test_stream(mut device: Vec<u8>, tag: str, step: u64, stamp: u64, rows: u64, value: [u8]) {
+    max_counted_stream(mut device, tag, (step + 1) * rows, stamp, rows, value)
+}
+
+priv fn max_counted_stream(mut device: Vec<u8>, tag: str, end: u64, stamp: u64, rows: u64, value: [u8]) {
     let stream: Vec<u8> = []
     let time: Vec<u8> = []
     time.push_u64_be(stamp)
     max_tag(mut stream, "STMP", 'J', 8, time)
     let total: Vec<u8> = []
-    total.push_u32_be((100 + (step + 1) * rows).to_u32())
+    total.push_u32_be((100 + end).to_u32())
     max_tag(mut stream, "TSMP", 'L', 4, total)
     if tag == "GYRO" || tag == "ACCL" {
         // A 90 degree turn around body Z, as in the MAX's MTRX.
@@ -226,4 +230,79 @@ test "MAX excludes one final exposure only after matching every attitude packet"
     let counter = std.bytes.find(data, 0, data.len(), b"TSMP")
     data[counter] = 'X'
     assert (try parse_max_gpmf(data, 6, 25.0)) is .Err(_)
+}
+
+/// A 25 fps camera with four poses per packet. The exposure packet
+/// boundaries move while each sample retains its index on the video clock.
+priv fn max_split_packets(counts: [u64], offsets: [u64]) -> Vec<u8> {
+    let data: Vec<u8> = []
+    let exposures: u64 = 0
+    for i in 0..counts.len() {
+        let start = 1_000_000 + i * 160_000
+        let device: Vec<u8> = []
+        for tag in ["CORI", "IORI"] {
+            max_test_stream(mut device, tag, i, start, 4, [0, 100, 0, 0, 0, 0, 0, 0])
+        }
+        max_test_stream(mut device, "GRAV", i, start, 4, [0, 0, 0, 100, 0, 0])
+        let stamp = 1_000_000 + exposures * 40_000 + offsets[i]
+        exposures += counts[i]
+        max_counted_stream(mut device, "SHUT", exposures, stamp, counts[i], [60, 0, 0, 0])
+        max_test_stream(mut device, "GYRO", i, start, 128, [0, 200, 254, 212, 1, 144])
+        max_test_stream(mut device, "ACCL", i, start, 32, [0, 0, 252, 43, 0, 0])
+        max_tag(mut data, "DEVC", 0, 1, device)
+    }
+    data
+}
+
+test "MAX anchors split exposure packets to continuous pose clocks through a final boundary" {
+    let counts = [4u64, 2, 6, 4, 4, 4, 4, 4, 4, 4, 4, 4, 3, 6]
+    let offsets = [0u64, 0, 12500, 3000, 5000, 2000, 12000, 0, 0, 0, 0, 0, 0, 0]
+    let data = max_split_packets(counts, offsets)
+    let t = parse_max_gpmf(data, 57, 25.0)?
+    assert t.cori.len() == 56 && t.gravity.len() == 56 && t.shutters.len() == 56
+    assert t.shutter_alignment is .Some(a) && a.packets == 5 && a.max_error_us == 12500.0
+    offsets[7] = 2000
+    assert (try parse_max_gpmf(max_split_packets(counts, offsets), 57, 25.0)) is .Err(_)
+    offsets[7] = 0
+    offsets[2] = 13001
+    assert (try parse_max_gpmf(max_split_packets(counts, offsets), 57, 25.0)) is .Err(_)
+    offsets[2] = 0
+    counts[1] = 1
+    counts[2] = 7
+    assert (try parse_max_gpmf(max_split_packets(counts, offsets), 57, 25.0)) is .Err(_)
+}
+
+test "MAX trims one picture when all four counted streams end together" {
+    let counts = [4u64, 4, 4, 4, 4, 4]
+    let offsets = [0u64, 0, 0, 0, 0, 1079]
+    let data = max_split_packets(counts, offsets)
+    let t = parse_max_gpmf(data, 25, 25.0)?
+    assert t.cori.len() == 24 && t.shutters.len() == 24
+    assert t.shutter_alignment is .Some(a) && a.max_error_us == 1079.0
+    assert (try parse_max_gpmf(data, 26, 25.0)) is .Err(_)
+    offsets[4] = 1500
+    assert (try parse_max_gpmf(max_split_packets(counts, offsets), 25, 25.0)) is .Err(_)
+    offsets[4] = 0
+    offsets[5] = 2001
+    assert (try parse_max_gpmf(max_split_packets(counts, offsets), 25, 25.0)) is .Err(_)
+    let counter = std.bytes.find(data, 0, data.len(), b"TSMP")
+    data[counter] = 'X'
+    assert (try parse_max_gpmf(data, 25, 25.0)) is .Err(_)
+}
+
+test "MAX rejects a shifted exposure origin even with uninterrupted counters" {
+    let counts = [4u64, 4, 4, 4, 4, 4]
+    let offsets = [0u64, 0, 0, 0, 0, 0]
+    let data = max_split_packets(counts, offsets)
+    assert (try parse_max_gpmf(data, 25, 25.0)) is .Ok(_)
+    let at: u64 = 0
+    for _ in 0..counts.len() {
+        at = std.bytes.find(data, at, data.len(), b"SHUT")
+        // The TSMP payload ends just before SHUT in this fixture.
+        data[at - 1] += 1
+        at += 4
+    }
+    assert (try parse_max_gpmf(data, 25, 25.0)) is .Err(_)
+    offsets[0] = 1001
+    assert (try parse_max_gpmf(max_split_packets(counts, offsets), 25, 25.0)) is .Err(_)
 }

@@ -202,31 +202,34 @@ priv fn MaxChannel.check_frames(channel: MaxChannel, clock: MaxClock, key: str) 
     }
 }
 
-/// Some early MAX recordings end with one more exposure and HEVC pair than
-/// attitude samples. Accept only a final row, with packet boundaries and
-/// uninterrupted counters independently corroborated by all four channels.
+/// Early MAX files can end one picture after all three attitude channels.
+/// SHUT either ends with them or has one extra exposure. Require the same
+/// counter origin and continuous packets on all four independent streams.
 priv fn MaxStreams.has_unoriented_tail(s: MaxStreams, frames: u64) -> bool {
     let n = s.shutter.packets.len()
-    if n < 3 || !s.shutter.all_counted || s.shutter.count != frames { return false }
-    s.cori.matches_tail(s.shutter) && s.iori.matches_tail(s.shutter) && s.gravity.matches_tail(s.shutter)
+    if n < 3 || !s.shutter.all_counted || s.cori.count + 1 != frames { return false }
+    if s.shutter.count != frames && s.shutter.count != s.cori.count { return false }
+    s.cori.matches_tail(s.shutter, frames) && s.iori.matches_tail(s.shutter, frames)
+        && s.gravity.matches_tail(s.shutter, frames)
 }
 
-priv fn MaxChannel.matches_tail(channel: MaxChannel, shutter: MaxChannel) -> bool {
+priv fn MaxChannel.matches_tail(channel: MaxChannel, shutter: MaxChannel, frames: u64) -> bool {
     let n = shutter.packets.len()
-    if channel.packets.len() != n || !channel.all_counted || channel.count + 1 != shutter.count { return false }
+    if channel.packets.len() != n || !channel.all_counted || channel.count + 1 != frames { return false }
     let total = channel.last_total ?? return false
     let end = shutter.last_total ?? return false
-    if end == 0 || total != end - 1 { return false }
-    // A jittering shutter can straddle a packet boundary. Compare cumulative
-    // counters rather than requiring identical packet sizes throughout.
+    if total < channel.count || end < shutter.count || total - channel.count != end - shutter.count { return false }
+    // A packet boundary can fall two exposures behind the poses. The
+    // independent timestamp checks below still date each channel by row.
     let poses: u64 = 0
     let exposures: u64 = 0
     for i in 0..n - 1 {
         poses += channel.packets[i].rows
         exposures += shutter.packets[i].rows
-        if poses > exposures + 1 || exposures > poses + 1 { return false }
+        if poses > exposures + 2 || exposures > poses + 1 { return false }
     }
-    poses == exposures
+    // A late exposure can cross into the last packet.
+    poses == exposures || poses == exposures + 1
 }
 
 /// A MAX can briefly misstamp a SHUT packet while its per-frame samples remain
@@ -246,17 +249,19 @@ priv fn MaxStreams.check_shutter(streams: MaxStreams, clock: MaxClock, tail: boo
         if error > 1000.0 {
             adjusted += 1
             consecutive += 1
-            // At 23.976-30 fps, 10 ms stays below a third of a frame.
-            // Allow one isolated outlier even on short clips, never a sustained shift.
+            let last = i + 1 == n
             let supported = if tail {
-                // Older cameras can jitter in short bursts. Every packet has
-                // been checked against all three frame-accurate channels.
-                consecutive <= 3 && adjusted * 2 < n
+                // Three counted, frame-accurate pose channels independently
+                // anchor this clock. Keep jitter below 0.4 frame at 30 fps.
+                // With a common short tail the final SHUT stamp may be
+                // slightly off, provided the preceding stamp is on time.
+                let anchored = !last || (shutter.count == clock.frames && consecutive == 1 && error <= 2000.0)
+                anchored && error <= 13000.0 && consecutive <= 5 && adjusted * 2 < n
             } else {
-                consecutive <= 2 && adjusted <= std.num.max(1, n / 10) && shutter.all_counted
-                    && shutter.count == streams.cori.count && shutter.count == streams.gravity.count
+                !last && error <= 10000.0 && consecutive <= 2 && adjusted <= std.num.max(1, n / 10)
+                    && shutter.all_counted && shutter.count == streams.cori.count && shutter.count == streams.gravity.count
             }
-            if i == 0 || i + 1 == n || error > 10000.0 || !supported {
+            if i == 0 || !supported {
                 fail problem("GoPro SHUT timestamps do not match the video frame clock. Check the original .360 file")
             }
             largest = largest.max(error)
@@ -383,12 +388,12 @@ pub fn parse_max_gpmf(bytes: [u8], video_frames: u64, fps: f64) -> MaxTelemetry 
     let clock = MaxClock { first_us: streams.cori.packets[0].first_us, frames: frame_count, fps }
     streams.cori.check_frames(clock, "CORI")?
     streams.gravity.check_frames(clock, "GRAV")?
+    if streams.iori.count > 0 { streams.iori.check_frames(clock, "IORI")? }
     let shutter_alignment = streams.check_shutter(clock, tail)?
     let cori = streams.cori.rotations(bytes, frame_count)?
     let iori = if streams.iori.count == 0 {
         [NO_ROTATION for _ in 0..frame_count]
     } else {
-        streams.iori.check_frames(clock, "IORI")?
         streams.iori.rotations(bytes, frame_count)?
     }
     let gravity: Vec<Vec3> = Vec.with_capacity(frame_count)
